@@ -24,10 +24,11 @@ git diff --check
 
 ## 修改与发布
 
-修改配置页或签到数据页的 Vue 组件后，在 `frontend/nodeseekv3/` 运行 `npm ci` 和 `npm run build`。
-提交组件源码和生成的 `plugins.v3/nodeseekv3/dist/assets/`，使 MoviePilot 可以直接加载插件页面。
+修改 Vue 组件后，在对应的 `frontend/nodeseekv3/` 或 `frontend/seedaudit/` 中运行 `npm ci` 和 `npm run build`。
+提交组件源码和生成的 `plugins.v3/<插件目录>/dist/assets/`，使 MoviePilot 可以直接加载插件页面。
+巡检测试位于 `tests/v3/seedaudit/`，只使用模拟下载器和临时文件。连接层不允许自动重连、修改下载器状态或写入媒体目录。
 
-1. 修改 `plugins.v3/nodeseekv3/` 下的源码，按需要维护 `tests/`。
+1. 修改 `plugins.v3/` 下对应插件的源码，按需要维护 `tests/`。
 2. 运行离线检查，并在 MoviePilot 中验证实际行为。
 3. 发布新版时，同时更新 `plugin_version`、`package.v3.json` 中的 `version`，
    并将当前版本更新记录放到 `history` 第一项。

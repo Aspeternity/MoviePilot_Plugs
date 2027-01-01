@@ -9,6 +9,8 @@ htmlcov/
 venv/
 /frontend/nodeseekv3/node_modules/
 /plugins.v3/nodeseekv3/dist/index.html
+/frontend/seedaudit/node_modules/
+/plugins.v3/seedaudit/dist/index.html
 
 # Local configuration and runtime data
 .env

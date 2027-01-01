@@ -165,7 +165,7 @@ class FakeContext:
 def test_metadata_form_and_schedule(plugin_module):
     """核对 V3 元数据、表单模型和北京时间调度。"""
     plugin = plugin_module.NodeSeekV3()
-    metadata = json.loads((ROOT / "package.v3.json").read_text())["NodeSeekV3"]
+    metadata = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["NodeSeekV3"]
     assert metadata["version"] == plugin.plugin_version
     assert metadata["system_version"] == ">=3.2.8"
     form, defaults = plugin.get_form()

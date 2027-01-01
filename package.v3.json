@@ -23,5 +23,20 @@
     },
     "author_url": "https://github.com/Aspeternity",
     "plugin_readme": "https://github.com/Aspeternity/MoviePilot_Plugs/blob/main/README.md"
+  },
+  "SeedAudit": {
+    "name": "PT 保种巡检",
+    "description": "跨 qBittorrent 和 Transmission 实例核对下载任务与本地文件，查看缺失、辅种关系、硬链接和无引用文件。只读巡检。",
+    "labels": "下载管理",
+    "version": "1.0.0",
+    "icon": "",
+    "author": "Aspeternity",
+    "level": 2,
+    "system_version": ">=3.2.8",
+    "history": {
+      "v1.0.0": "支持多实例动态发现、退役保护、路径映射、逐文件双向巡检、观察期和定时通知。"
+    },
+    "author_url": "https://github.com/Aspeternity",
+    "plugin_readme": "https://github.com/Aspeternity/MoviePilot_Plugs/blob/main/SeedAudit.md"
   }
 }
