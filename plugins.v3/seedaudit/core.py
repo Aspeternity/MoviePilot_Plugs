@@ -1,6 +1,7 @@
 """增量实例登记、目录健康检查、双向文件核对。无媒体写入操作。"""
 
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 import json
 import os
@@ -9,7 +10,7 @@ import time
 from uuid import uuid4
 
 from .adapters import DRIVERS, Incomplete, digest, translate
-from .storage import dump, read, write
+from .storage import dump, group_counts, read, rebuild_groups, write
 
 
 class Cancelled(Exception):
@@ -41,9 +42,17 @@ def settings(config):
     return roots, libraries, marker
 
 
+def excluded_keys(config):
+    """已明确排除、不参与巡检的下载器标识集合。"""
+    raw = config.get("excluded")
+    return {str(k) for k in raw if isinstance(k, str) and k} if isinstance(raw, list) else set()
+
+
 def signature(sources, config):
-    """扫描期间实例、映射、启用状态或可用性变化则放弃本轮。"""
-    return digest([config, {key: s.public() for key, s in sources.items()}])
+    """扫描期间参与巡检的实例、映射、启用状态或可用性变化则放弃本轮。"""
+    excluded = excluded_keys(config)
+    active = {key: s.public() for key, s in sources.items() if key not in excluded}
+    return digest([config, active])
 
 
 def _scope(source, config, roots):
@@ -53,10 +62,14 @@ def _scope(source, config, roots):
 
 
 def register(previous, sources, config, roots):
-    """旧配置消失时进入待确认状态，重新出现时恢复原身份。"""
+    """旧配置消失时进入待确认状态，重新出现时恢复原身份；已排除实例不参与目录覆盖。"""
+    excluded = excluded_keys(config)
     registry = {key: dict(item, status="待退役", pending=True)
-                for key, item in previous.items() if key not in sources and not item.get("retired")}
+                for key, item in previous.items()
+                if key not in sources and key not in excluded and not item.get("retired")}
     for key, s in sources.items():
+        if key in excluded:
+            continue
         old = previous.get(key, {})
         if old.get("retired"):
             old = {}
@@ -119,6 +132,36 @@ def _inventory(db, root, tick, library=False, marker=""):
     return before, count
 
 
+@contextmanager
+def _request(stage):
+    """按请求阶段区分错误。只用类型判断，不把异常里的地址、令牌或文件名写入报告。"""
+    try:
+        yield
+    except (Cancelled, Incomplete):
+        raise
+    except Exception as exc:
+        # SDK 由宿主提供，离线测试不需要导入两个客户端库。兼容客户端包装的异常。
+        names = {cls.__name__ for err in (exc, exc.__cause__, exc.__context__) if err is not None
+                 for cls in type(err).__mro__}
+        if names & {"TransmissionTimeoutError", "TimeoutError", "Timeout", "ReadTimeoutError", "ConnectTimeoutError"}:
+            reason = stage + "超时"
+        elif names & {"TransmissionAuthError", "LoginFailed", "HTTP401Error", "HTTP403Error"}:
+            reason = "下载器认证失败"
+        elif names & {"TransmissionConnectError", "APIConnectionError", "ConnectionError"}:
+            reason = "下载器连接失败"
+        elif isinstance(exc, (KeyError, TypeError, ValueError, AttributeError, IndexError)):
+            reason = stage + "返回字段异常"
+        else:
+            reason = stage + "失败"
+        raise Incomplete(reason) from None
+
+
+def _read_files(driver, tasks, tick):
+    # 生成器的请求实际发生在迭代时。数据库和路径处理错误不应被当作 RPC 故障。
+    with _request("读取文件清单"):
+        yield from driver.files(tasks, tick)
+
+
 def _collect(db, source, member, roots, tick, now):
     """采集一个实例。任何未识别的任务目录都不能当作空目录。"""
     if not source.enabled:
@@ -128,7 +171,10 @@ def _collect(db, source, member, roots, tick, now):
     if source.instance is None:
         raise Incomplete("未连接")
     driver = DRIVERS[source.kind](source.instance)
-    tasks = driver.tasks()
+    if driver.client is None:
+        raise Incomplete("MP 客户端未连接")
+    with _request("读取任务清单"):
+        tasks = driver.tasks()
     old = member.get("count", 0)
     if old and (not tasks or len(tasks) < old * .5):
         inventory = digest(sorted(tasks))
@@ -138,7 +184,7 @@ def _collect(db, source, member, roots, tick, now):
     hit_roots = set()
     outside = 0
     sample = ""
-    for task, relative, size, selected in driver.files(tasks, tick):
+    for task, relative, size, selected in _read_files(driver, tasks, tick):
         tick()
         if size < 0:
             raise Incomplete("异常文件大小")
@@ -211,9 +257,10 @@ def _classify(db, root, now, hours, reset, weak, tick):
             category = "mismatch"
         elif refs:
             category = "shared" if len(refs) > 1 else "normal"
-        elif not inode or weak or nlink != 1 or path.lower().endswith((
+        elif not inode or weak or nlink != 1 or PurePosixPath(path).name.lower() in (
+                "thumbs.db", "desktop.ini", ".ds_store") or path.lower().endswith((
                 ".part", ".!qb", ".tmp", ".nfo", ".srt", ".ass", ".ssa", ".sub", ".idx", ".jpg",
-                ".png", ".sfv", ".torrent", ".ds_store", ".sha1", ".md5", ".url", ".strm")) or any(
+                ".png", ".sfv", ".torrent", ".sha1", ".md5", ".url", ".strm")) or any(
                 part.startswith(".") or part.lower() in ("sample", "samples") for part in PurePosixPath(path).parts):
             category = "protected"
         else:
@@ -257,8 +304,11 @@ def scan(db, config, discover, tick=lambda: None, progress=lambda _: None, clock
     previous = read(db, "report", {})
     registry = register(read(db, "registry", {}), sources, config, roots)
     _prepare(db)
+    excluded = excluded_keys(config)
     checks, errors, volumes = {}, {}, {}
     for key, source in sources.items():
+        if key in excluded:
+            continue
         tick()
         progress("读取任务 · " + source.name)
         member = registry[key]
@@ -273,14 +323,19 @@ def scan(db, config, discover, tick=lambda: None, progress=lambda _: None, clock
             if "超出指定范围" in str(exc):
                 member["scope"] = roots
         except Exception:
-            member["status"] = "连接失败或返回的字段不完整"
-    for directory in libraries:
+            member["status"] = "处理任务清单失败"
+
+    # 采集失败的目录本轮一定无法出报告，避免此时再给正在搬运数据的磁盘施压。
+    coverage = {root: [key for key, m in registry.items() if root in m["scope"]] for root in roots}
+    eligible = [root for root, keys in coverage.items()
+                if keys and all(key in checks for key in keys)]
+    for directory in (libraries if eligible else []):
         progress("核对保护目录 · " + directory)
         try:
             _inventory(db, directory, tick, library=True)
         except (OSError, Incomplete):
             errors.update(dict.fromkeys(roots, "保护目录不可读或挂载异常"))
-    for root in roots:
+    for root in eligible:
         tick()
         progress("读取文件 · " + root)
         try:
@@ -299,22 +354,26 @@ def scan(db, config, discover, tick=lambda: None, progress=lambda _: None, clock
     for key, (driver, tasks, before) in checks.items():
         tick()
         try:
-            if driver.tasks() == tasks:
-                continue
-        except Exception:
-            pass
-        registry[key] = dict(before, status="任务变化或复查失败")
+            with _request("复核任务清单"):
+                if driver.tasks() == tasks:
+                    continue
+            reason = "任务清单发生变化"
+        except Incomplete as exc:
+            reason = str(exc)
+        registry[key] = dict(before, status=reason)
     report = {"at": now, "roots": {}, "signature": token}
     for root in roots:
         tick()
         progress("核对引用 · " + root)
-        members = [item for item in registry.values() if root in item["scope"]]
+        members = [registry[key] for key in coverage[root]]
         reason = errors.get(root)
         if not members:
             reason = "无关联实例，目录未覆盖"
         bad = [m for m in members if m["status"] != "已核对"]
         if bad:
             reason = "，".join(m["name"] + " · " + m["status"] for m in bad)
+            if any(m["status"].endswith("超时") for m in bad):
+                reason += "。请检查下载器是否响应，待搬运或校验结束后重新巡检"
         past = previous.get("roots", {}).get(root, {})
         epoch = digest([sorted((m["uid"], m["mapping"]) for m in members), libraries, marker, config.get("weak")])
         if reason:
@@ -339,6 +398,11 @@ def scan(db, config, discover, tick=lambda: None, progress=lambda _: None, clock
     if signature(discover(), config) != token:
         raise Incomplete("扫描期间下载器配置变化，请重新巡检")
     write(db, "registry", registry)
+    valid_roots = [r for r, state in report["roots"].items() if not state.get("error")]
+    rebuild_groups(db, valid_roots)
+    write(db, "groups_signature", token)
+    for r, gcounts in group_counts(db, valid_roots).items():
+        report["roots"][r]["groups"] = gcounts
     write(db, "report", report)
     tick()
     return report

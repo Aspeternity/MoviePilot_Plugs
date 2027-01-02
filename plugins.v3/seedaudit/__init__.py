@@ -3,6 +3,7 @@
 from collections import Counter
 from copy import deepcopy
 from threading import Event, Lock, Thread
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
@@ -15,7 +16,7 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import verify_token
 
 from . import adapters, core
-from .storage import database, page, read, write
+from .storage import clear, database, group_counts, page, page_groups, read, write
 
 
 def _admin(token: schemas.TokenPayload = Depends(verify_token)):
@@ -39,7 +40,7 @@ class SeedAudit(_PluginBase):
     auth_level = 2
 
     defaults = dict(enabled=False, notify=False, cron="0 4 * * *", roots="", libraries="",
-                    marker="", hours=24, weak=False, scopes={})
+                    marker="", hours=24, weak=False, scopes={}, excluded=[])
 
     def __init__(self):
         """运行状态独立于其他插件和分身。"""
@@ -52,11 +53,36 @@ class SeedAudit(_PluginBase):
         self._active = False
 
     def init_plugin(self, config=None):
-        """配置改变时撤销正在处理的旧快照。"""
+        """配置改变时撤销正在处理的旧快照；宿主重置时清空自有索引库。"""
         self.stop_service()
         self._config = {**deepcopy(self.defaults), **deepcopy(config or {})}
         self._active = True
         self._error = ""
+        self._reconcile_reset(bool(config))
+
+    def _reconcile_reset(self, has_config):
+        """联动宿主 plugindata 代际标记：MP 重置会清空 plugindata，据此同步清理 SQLite。"""
+        if not (hasattr(self, "get_data") and hasattr(self, "save_data")):
+            return
+        try:
+            host_gen = self.get_data("generation")
+        except Exception:
+            return
+        with self._lock:
+            with database(self._path()) as db:
+                local_gen = read(db, "generation")
+                has_data = bool(read(db, "report") or read(db, "registry"))
+                if (local_gen and host_gen != local_gen) or (not local_gen and not host_gen and not has_config and has_data):
+                    clear(db)
+                    local_gen = None
+                gen = host_gen or local_gen or uuid4().hex
+                if local_gen != gen:
+                    write(db, "generation", gen)
+                if host_gen != gen:
+                    try:
+                        self.save_data("generation", gen)
+                    except Exception:
+                        pass
 
     def get_state(self):
         """定时开关不影响手动只读巡检。"""
@@ -114,32 +140,46 @@ class SeedAudit(_PluginBase):
         problem = self._error
         try:
             sources = adapters.discover()
+            excluded = core.excluded_keys(self._config)
             changed = report.get("signature") != core.signature(sources, self._config)
             items = []
             for key, s in sources.items():
+                if key in excluded:
+                    items.append({**s.public(), "pending": False, "excluded": True, "status": "已排除"})
+                    continue
                 old = registry.get(key, {})
                 if old.get("retired"):
                     old = {}
-                items.append({**old, **s.public(), "pending": False,
+                items.append({**old, **s.public(), "pending": False, "excluded": False,
                               "status": "已禁用" if not s.enabled else "未连接" if s.instance is None
                               else "待扫描" if changed else old.get("status", "待扫描")})
             for key, item in registry.items():
-                if key not in sources and not item.get("retired"):
-                    items.append(dict(item, key=key, pending=True, status="待退役"))
+                if key not in sources and key not in excluded and not item.get("retired"):
+                    items.append(dict(item, key=key, pending=True, excluded=False, status="待退役"))
+            if not changed and report.get("roots"):
+                missing_groups = [r for r, st in report["roots"].items() if not st.get("error") and "groups" not in st]
+                if missing_groups:
+                    with database(self._path()) as db:
+                        gmap = group_counts(db, missing_groups, report.get("signature", ""))
+                    for r, gcounts in gmap.items():
+                        report["roots"][r]["groups"] = gcounts
         except Exception:
             items, changed, problem = [], True, "暂时无法读取 MP 下载器配置"
         return dict(instances=items, report=report, stale=changed, running=self._lock.locked(),
                     stage=self._stage, error=problem, config=deepcopy(self._config))
 
-    def files(self, category: str = "", search: str = "", number: int = 1, root: str = ""):
-        """仅返回当前范围内、本次成功扫描的目录。"""
+    def files(self, category: str = "", search: str = "", number: int = 1, root: str = "", view: str = "files",
+              sort: str = ""):
+        """仅返回当前范围内、本次成功扫描的目录。支持按文件或按资源(种子)分页与排序查看。"""
         with database(self._path()) as db:
             report = read(db, "report", {})
             if report.get("signature") != core.signature(adapters.discover(), self._config):
                 return dict(rows=[], total=0, stale=True)
             valid = [r for r, state in report.get("roots", {}).items()
                      if not state.get("error") and (not root or r == root)]
-            return page(db, valid, category, search, number)
+            if view == "torrents":
+                return page_groups(db, valid, category, search, number, report.get("signature", ""), sort=sort)
+            return page(db, valid, category, search, number, sort=sort)
 
     def retire(self, key: str):
         """仅解除已移除实例的覆盖保护。保留其历史状态，要求下一轮重新计算。"""
@@ -148,7 +188,8 @@ class SeedAudit(_PluginBase):
         try:
             with database(self._path()) as db:
                 registry = read(db, "registry", {})
-                if key not in registry or key in adapters.discover() or registry[key].get("retired"):
+                if (key not in registry or key in adapters.discover()
+                        or key in core.excluded_keys(self._config) or registry[key].get("retired")):
                     raise HTTPException(409, "实例状态已变化，请刷新")
                 registry[key]["retired"] = True
                 write(db, "registry", registry)
