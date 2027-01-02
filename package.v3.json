@@ -26,14 +26,15 @@
   },
   "SeedAudit": {
     "name": "PT 保种巡检",
-    "description": "跨 qBittorrent 和 Transmission 实例核对下载任务与本地文件，查看缺失、辅种关系、硬链接和无引用文件。只读巡检。",
+    "description": "跨 qBittorrent 和 Transmission 实例核对下载任务与本地文件，支持残缺校验与移除、无主文件回收站清理、重复挂种去重与失效死种治理。",
     "labels": "下载管理",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "icon": "",
     "author": "Aspeternity",
     "level": 2,
     "system_version": ">=3.2.8",
     "history": {
+      "v2.0.0": "升级 V2 保种治理闭环：重构为残缺种子、无主文件、异常种子三类直观体检与同卷回收站，支持完整度展示、安全校验修复、移除种子顺带隔离独占残余、同哈希跨端重复去重、失效死种清理、回收站一键还原清空与完整操作审计日志。",
       "v1.0.0": "支持多实例动态发现、退役保护、路径映射、逐文件双向巡检、观察期和定时通知。"
     },
     "author_url": "https://github.com/Aspeternity",

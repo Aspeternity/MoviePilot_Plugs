@@ -13,7 +13,7 @@ defineEmits(['close'])
       <header class="sa-header">
         <span class="sa-mark"><Icon name="scan" :size="23" /></span>
         <h2>{{ title }}</h2>
-        <span class="sa-label"><Icon name="lock" :size="13" />只读</span>
+        <span class="sa-label"><Icon name="shieldCheck" :size="13" />V2 治理</span>
         <span class="sa-spacer"></span>
         <slot name="tools" />
         <button type="button" class="sa-close sa-plain" aria-label="关闭" @click="$emit('close')"><Icon name="close" :size="21" /></button>

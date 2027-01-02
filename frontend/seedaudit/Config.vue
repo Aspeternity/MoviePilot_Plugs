@@ -446,8 +446,8 @@ onUnmounted(() => { clearTimeout(savedTimer); controller.abort() })
             <div class="sa-plan-row">
               <span class="sa-plan-ico" data-tone="brand"><Icon name="time" :size="16" /></span>
               <div class="sa-setting-copy">
-                <strong>无引用观察期</strong>
-                <p>至少两轮完整扫描且超过此时长后，无引用文件才进入待复核。</p>
+                <strong>长期无种标记时长</strong>
+                <p>无主文件超过此时长后标为「长期无种」，未满时长标为「新发现」防误删提醒，均可随时手动移入回收站。</p>
               </div>
               <div class="sa-unit-box">
                 <input

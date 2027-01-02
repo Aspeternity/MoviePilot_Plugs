@@ -10,7 +10,9 @@ import time
 from uuid import uuid4
 
 from .adapters import DRIVERS, Incomplete, digest, translate
-from .storage import dump, group_counts, read, rebuild_groups, write
+from .storage import dump, group_counts, groups_token, read, rebuild_groups, write
+
+TRASH_DIR = ".seedaudit_trash"
 
 
 class Cancelled(Exception):
@@ -49,10 +51,11 @@ def excluded_keys(config):
 
 
 def signature(sources, config):
-    """扫描期间参与巡检的实例、映射、启用状态或可用性变化则放弃本轮。"""
+    """扫描期间参与巡检的实例、映射、启用状态或可用性变化则放弃本轮。纯清理偏好不影响扫描快照。"""
     excluded = excluded_keys(config)
     active = {key: s.public() for key, s in sources.items() if key not in excluded}
-    return digest([config, active])
+    scan_config = {k: v for k, v in config.items() if k != "allow_purge"}
+    return digest([scan_config, active])
 
 
 def _scope(source, config, roots):
@@ -114,7 +117,7 @@ def _inventory(db, root, tick, library=False, marker=""):
                         db.execute("INSERT OR IGNORE INTO links VALUES(?)", (path,))
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    if name not in {"@eaDir", "#recycle", ".Trash", ".snapshot", "$RECYCLE.BIN", ".unwanted"}:
+                    if name not in {"@eaDir", "#recycle", ".Trash", ".snapshot", "$RECYCLE.BIN", ".unwanted", TRASH_DIR}:
                         stack.append(path)
                     continue
                 if not stat.S_ISREG(info.st_mode) or (marker and name == marker and folder == root):
@@ -205,13 +208,22 @@ def _collect(db, source, member, roots, tick, now):
             if not sample:
                 sample = location
             hit_roots.add(root)
-            db.execute("INSERT INTO refs VALUES(?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (root, location, member["uid"], source.name, task.hash, task.name, task.site,
-                        size, int(selected), int(task.check and selected and not padding and size > 0)))
+                        size, int(selected), int(task.check and selected and not padding and size > 0),
+                        int(task.added_at or 0), int(task.seeding_time or 0), int(task.uploaded or 0),
+                        float(task.ratio or 0.0), task.tracker_status or "ok", task.tracker_msg or ""))
     if tasks and not hit_roots:
         raise Incomplete("所有任务都在扫描范围外，请检查 MP 路径映射")
     member.pop("confirm_drop", None)
-    member.update(status="已核对", count=len(tasks), outside=outside, sample=sample, last=now)
+    member.update(
+        status="已核对",
+        count=len(tasks),
+        outside=outside,
+        sample=sample,
+        last=now,
+        tasks_map={h: [t.directory, t.temporary] for h, t in tasks.items()},
+    )
     return driver, tasks
 
 
@@ -236,7 +248,9 @@ def _classify(db, root, now, hours, reset, weak, tick):
         tick()
         path, size, inode, nlink, mtime, previous, since, old = row
         refs = [dict(r) for r in db.execute(
-            "SELECT uid,client,hash,title,site,expected,selected,required FROM refs WHERE path=?", (path,))]
+            "SELECT uid,client,hash,title,site,expected,selected,required,"
+            "added_at,seeding_time,uploaded,ratio,tracker_status,tracker_msg "
+            "FROM refs WHERE path=?", (path,))]
         required = [ref for ref in refs if ref["required"]]
         symbolic = has_links and _linked(db, path)
         aliases = []
@@ -281,7 +295,8 @@ def _classify(db, root, now, hours, reset, weak, tick):
 def _prepare(db):
     """工作集使用 SQLite 临时索引，不把全部文件加载到内存。"""
     db.executescript("""
-    CREATE TEMP TABLE refs(root,path,uid,client,hash,title,site,expected,selected,required);
+    CREATE TEMP TABLE refs(root,path,uid,client,hash,title,site,expected,selected,required,
+                           added_at,seeding_time,uploaded,ratio,tracker_status,tracker_msg);
     CREATE INDEX temp.by_path ON refs(path);
     CREATE INDEX temp.by_root ON refs(root,path);
     CREATE TEMP TABLE disk(root,path TEXT PRIMARY KEY,size,inode,nlink,mtime);
@@ -400,9 +415,11 @@ def scan(db, config, discover, tick=lambda: None, progress=lambda _: None, clock
     write(db, "registry", registry)
     valid_roots = [r for r, state in report["roots"].items() if not state.get("error")]
     rebuild_groups(db, valid_roots)
-    write(db, "groups_signature", token)
+    gtoken = groups_token(token)
+    write(db, "groups_signature", gtoken)
     for r, gcounts in group_counts(db, valid_roots).items():
         report["roots"][r]["groups"] = gcounts
+    report["groups_token"] = gtoken
     write(db, "report", report)
     tick()
     return report
