@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  actionLabel,
+  completenessText,
+  completenessValue,
+  durationText,
+  errorMessage,
   groupBadge,
+  isHighRiskRecheck,
   isValidAbsoluteDir,
   listLocalDirectories,
+  missingSummary,
   normalizePath,
   parsePaths,
   pathsConflict,
   pctText,
   protectedReason,
+  request,
   savePluginConfig,
   shortHash,
   shortLabels,
@@ -147,4 +155,43 @@ test('protectedReason, pctText, shortSite, and groupBadge explain protection and
   ], '/PT/RSS/保种')
   assert.equal(nested.dir, '/PT/RSS/保种/Bluray/BDMV')
   assert.deepEqual(nested.items.map(i => i.relName), ['index.bdmv', 'STREAM/00001.m2ts'])
+})
+
+test('request forwards JSON payload on POST and actionLabel/errorMessage format safely', async () => {
+  const calls = []
+  const props = {
+    pluginId: 'SeedAudit',
+    api: {
+      async post(url, data, opts) {
+        calls.push({ url, data, opts })
+        return { requested: 1, succeeded: 1, failed: 0, results: [] }
+      },
+    },
+  }
+  const res = await request(props, 'recheck', {}, 'post', undefined, { category: 'missing', root: '/PT' })
+  assert.equal(res.succeeded, 1)
+  assert.equal(calls[0].url, 'plugin/SeedAudit/recheck')
+  assert.deepEqual(calls[0].data, { category: 'missing', root: '/PT' })
+  assert.equal(actionLabel('recheck'), '校验修复')
+  assert.equal(actionLabel('quarantine'), '移入回收站')
+  assert.equal(actionLabel('remove_task'), '移除种子')
+  assert.equal(durationText(0), '刚添加')
+  assert.equal(durationText(1800), '< 1 小时')
+  assert.equal(durationText(36000), '10 小时')
+  assert.equal(durationText(86400 * 12), '12 天')
+  assert.equal(errorMessage({ response: { data: { detail: '巡检结果已过期' } } }, '默认错误'), '巡检结果已过期')
+  assert.equal(errorMessage(new Error(''), '默认错误'), '默认错误')
+
+  const tinyMiss = { missing: 2, mismatch: 0, completeness: 99.9, missing_size: 200 * 1024 }
+  assert.equal(completenessValue(tinyMiss), 99.9)
+  assert.equal(completenessText(tinyMiss), '99.9%')
+  assert.equal(isHighRiskRecheck(tinyMiss), false)
+  assert.match(missingSummary(tinyMiss), /完整 99\.9% · 缺 200 KiB/)
+
+  const hugeMiss = { missing: 1, mismatch: 0, completeness: 0, missing_size: 200 * 1024 ** 3 }
+  assert.equal(completenessText(hugeMiss), '0%')
+  assert.equal(isHighRiskRecheck(hugeMiss), true)
+
+  const bigPartial = { missing: 1, mismatch: 0, completeness: 98.5, missing_size: 600 * 1024 ** 2 }
+  assert.equal(isHighRiskRecheck(bigPartial), true)
 })

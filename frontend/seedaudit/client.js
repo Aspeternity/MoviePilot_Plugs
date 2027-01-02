@@ -1,12 +1,17 @@
-// 支持 MP 的统一响应及直接返回的插件数据。
-export async function request(props, endpoint, params = {}, method = 'get', signal) {
+// 支持 MP 的统一响应及直接返回的插件数据，支持 POST 传递 JSON 负载。
+export async function request(props, endpoint, params = {}, method = 'get', signal, data = {}) {
   const url = 'plugin/' + encodeURIComponent(props.pluginId) + '/' + endpoint
   const options = { params, signal, feedback: 'silent' }
   const body = method === 'post'
-    ? await props.api.post(url, {}, options)
+    ? await props.api.post(url, data ?? {}, options)
     : await props.api.get(url, options)
-  if (!body || body.success === false) throw new Error('请求失败')
+  if (!body || body.success === false) throw new Error(body?.message || body?.detail || '请求失败')
   return body.success === true && Object.hasOwn(body, 'data') ? body.data : body
+}
+
+export function errorMessage(err, fallback = '操作失败，请稍后重试。') {
+  const detail = err?.response?.data?.detail || err?.response?.data?.message || err?.message
+  return typeof detail === 'string' && detail.trim() ? detail.trim() : fallback
 }
 
 // 直接调用 MP 标准配置更新接口，避免宿主 save 事件强制关闭插件弹窗。
@@ -126,13 +131,35 @@ export function countText(value) {
 }
 
 export const labels = {
-  missing: '文件缺失', mismatch: '大小异常', review: '待复核', watch: '观察中',
+  broken: '残缺种子', orphan: '无主文件', abnormal: '异常种子',
+  missing: '文件缺失', mismatch: '大小异常', review: '长期无种', watch: '新发现',
   normal: '单站保种', shared: '多站保种', protected: '保护文件',
 }
 
 export const shortLabels = {
-  missing: '缺失', mismatch: '大小异常', review: '待复核', watch: '观察中',
+  missing: '缺失', mismatch: '大小异常', review: '长期无种', watch: '新发现',
   normal: '单站', shared: '多站', protected: '保护',
+}
+
+export const actionLabels = {
+  recheck: '校验修复',
+  remove_task: '移除种子',
+  quarantine: '移入回收站',
+  restore: '还原文件',
+  purge: '彻底删除',
+}
+
+export function actionLabel(action) {
+  return actionLabels[action] || action || '操作'
+}
+
+export function durationText(seconds) {
+  const sec = Number(seconds || 0)
+  if (!Number.isFinite(sec) || sec <= 0) return '刚添加'
+  const hours = Math.floor(sec / 3600)
+  if (hours < 1) return '< 1 小时'
+  if (hours < 48) return `${hours} 小时`
+  return `${Math.floor(hours / 24)} 天`
 }
 
 const SYSTEM_FILES = new Set(['thumbs.db', 'desktop.ini', '.ds_store'])
@@ -229,6 +256,33 @@ export function groupBadge(group) {
     return { kind: 'shared', text: group.site_count > 1 ? `${group.site_count} 站辅种` : `${group.task_count} 任务` }
   }
   return { kind: 'normal', text: '单站' }
+}
+
+export const HIGH_RISK_MISSING_BYTES = 500 * 1024 * 1024
+
+export function completenessValue(group) {
+  if (!group) return 100
+  if (typeof group.completeness === 'number' && Number.isFinite(group.completeness)) {
+    return Math.max(0, Math.min(100, group.completeness))
+  }
+  return group.missing > 0 || group.mismatch > 0 ? 0 : 100
+}
+
+export function completenessText(group) {
+  const val = completenessValue(group)
+  if (val >= 100) return '100%'
+  if (val <= 0) return '0%'
+  return (Number.isInteger(val) ? String(val) : val.toFixed(1).replace(/\.0$/, '')) + '%'
+}
+
+export function isHighRiskRecheck(group) {
+  if (!group || (!group.missing && !group.mismatch)) return false
+  return completenessValue(group) < 95 || Number(group.missing_size || 0) >= HIGH_RISK_MISSING_BYTES
+}
+
+export function missingSummary(group) {
+  if (!group || (!group.missing && !group.mismatch)) return ''
+  return `完整 ${completenessText(group)} · 缺 ${bytes(Number(group.missing_size || 0))}`
 }
 
 export function timestamp(seconds) {

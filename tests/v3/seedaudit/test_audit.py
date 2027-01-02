@@ -87,6 +87,8 @@ class Client:
         self.state, self.progress = "stalledUP", 1
         self.empty = False
         self.calls = []
+        self.rechecked = []
+        self.removed = []
 
     def torrents_info(self):
         self.calls.append("list")
@@ -99,6 +101,15 @@ class Client:
         assert torrent_hash == self.key
         return [dict(name=n, size=s, priority=int(w)) for n, s, w in self.files]
 
+    def torrents_recheck(self, torrent_hashes):
+        self.calls.append("recheck")
+        self.rechecked.append(list(torrent_hashes))
+
+    def torrents_delete(self, delete_files=False, torrent_hashes=None):
+        assert delete_files is False
+        self.calls.append("remove")
+        self.removed.append(list(torrent_hashes or []))
+
     def get_torrents(self, ids=None, arguments=None):
         self.calls.append("rpc")
         if self.empty:
@@ -110,6 +121,15 @@ class Client:
             fields.update(files=[dict(name=n, length=s) for n, s, _ in self.files],
                           wanted=[int(w) for _, _, w in self.files])
         return [NS(fields=fields)]
+
+    def verify_torrent(self, ids):
+        self.calls.append("verify")
+        self.rechecked.append(list(ids))
+
+    def remove_torrent(self, ids, delete_data=False):
+        assert delete_data is False
+        self.calls.append("remove")
+        self.removed.append(list(ids))
 
 
 def test_dynamic_instances_and_retirement(mp):
@@ -277,7 +297,11 @@ def test_contract(mp):
     with pytest.raises(HTTPException):
         mp.mod._admin(NS(super_user=False))
     assert all(route["auth"] == "bear" and route["dependencies"] for route in p.get_api())
-    assert {r["path"] for r in p.get_api()} == {"/status", "/files", "/scan", "/cancel", "/retire"}
+    assert {r["path"] for r in p.get_api()} == {
+        "/status", "/files", "/scan", "/cancel", "/retire",
+        "/recheck", "/remove_tasks", "/clean",
+        "/quarantine", "/quarantine/restore", "/quarantine/purge", "/logs",
+    }
     entry = json.loads((ROOT / "package.v3.json").read_text(encoding="utf8"))["SeedAudit"]
     assert p.plugin_version == entry["version"] == next(iter(entry["history"]))[1:]
     assert (PLUGIN / p.get_render_mode()[1] / "remoteEntry.js").is_file()
@@ -567,10 +591,14 @@ def test_torrent_group_view_merges_cross_seeds_and_surfaces_issues(mp):
     assert mp.plugin.files(category="missing", view="torrents")["total"] == 1
     assert mp.plugin.files(category="shared", view="torrents")["total"] == 1
     assert mp.plugin.files(category="normal", view="torrents")["total"] == 1
-    assert mp.plugin.files(category="watch", view="torrents")["total"] == 0
+    assert mp.plugin.files(category="watch", view="torrents")["total"] == 1
     assert mp.plugin.files(search="hash-3", view="torrents")["total"] == 1
     gcounts = mp.plugin.status()["report"]["roots"][mp.path]["groups"]
-    assert gcounts == {"total": 2, "shared": 1, "normal": 1, "missing": 1, "mismatch": 0}
+    assert gcounts == {
+        "total": 2, "shared": 1, "normal": 1, "missing": 1, "mismatch": 0, "broken": 1,
+        "review": 0, "watch": 1, "orphan": 1,
+        "abnormal": 0, "duplicate": 0, "dead": 0,
+    }
 
     # 模拟旧快照尚无 groups 表数据时，按种子视图可惰性重建。
     with mp.mod.database(mp.plugin._path()) as db:
@@ -647,3 +675,520 @@ def test_files_and_groups_sorting_and_whitelist_fallback(mp):
     assert file_names("size_desc") == ["beta-huge.mkv", "gamma-mid.mkv", "alpha-small.mkv"]
     assert file_names("size_asc") == ["alpha-small.mkv", "gamma-mid.mkv", "beta-huge.mkv"]
     assert file_names("unknown") == ["alpha-small.mkv", "beta-huge.mkv", "gamma-mid.mkv"]
+
+
+def test_recheck_qb_and_tr_deduplicates_and_records_audit_logs(mp):
+    qb = mp.add("qb", [("video.mkv", 3, True), ("miss-a.mkv", 10, True), ("miss-b.mkv", 20, True)], key="hash-qb")
+    tr = mp.add("tr", [("video.mkv", 99, True), ("skip.mkv", 5, False)], tr=True, key="hash-tr")
+    mp.add("ok-tr", [("video.mkv", 3, True)], tr=True, key="hash-ok")
+    counts = mp.run(10000)[mp.path]["counts"]
+    assert counts["missing"] == 2 and counts["mismatch"] == 1
+
+    # 资源组任务携带 uid；模拟旧库无 v2 签名时自动惰性补建 uid。
+    with mp.mod.database(mp.plugin._path()) as db:
+        db.execute("UPDATE meta SET v='\"old\"' WHERE k='groups_signature'")
+    groups = mp.files(category="missing", view="torrents")
+    assert len(groups) == 1
+    uid_by_client = {t["client"]: t["uid"] for t in groups[0]["tasks"]}
+    assert uid_by_client["qb"] and uid_by_client["tr"]
+
+    # 显式目标去重校验（包含重复项与大写哈希），每个客户端仅下发一次。
+    res = mp.plugin.recheck({
+        "targets": [
+            {"uid": uid_by_client["qb"], "hash": "HASH-QB"},
+            {"uid": uid_by_client["qb"], "hash": "hash-qb"},
+            {"uid": uid_by_client["tr"], "hash": "hash-tr"},
+        ],
+    })
+    assert res["requested"] == 2 and res["succeeded"] == 2 and res["failed"] == 0
+    assert qb.rechecked == [["hash-qb"]]
+    assert tr.rechecked == [["hash-tr"]]
+
+    # 按分类批量校验仅下发受缺失影响的 qb，不触碰健康任务 ok-tr。
+    qb.rechecked.clear()
+    tr.rechecked.clear()
+    batch = mp.plugin.recheck({"category": "missing", "root": mp.path})
+    assert batch["requested"] == 1 and batch["succeeded"] == 1
+    assert qb.rechecked == [["hash-qb"]]
+    assert tr.rechecked == []
+
+    # 审计日志完整落库、按最新倒序分页且不泄露凭据。
+    assert mp.plugin.status()["audit_count"] == 3
+    logs = mp.plugin.logs(number=1, action="recheck")
+    assert logs["total"] == 3
+    assert all(row["ok"] and row["action"] == "recheck" for row in logs["rows"])
+    assert "secret" not in json.dumps(logs)
+
+
+def test_recheck_guardrails_and_reset_clears_audit_logs(mp):
+    kv = {}
+    mp.plugin.get_data = lambda key: kv.get(key)
+    mp.plugin.save_data = lambda key, val: kv.__setitem__(key, val)
+    qb = mp.add("qb", [("video.mkv", 3, True), ("absent.mkv", 8, True)], key="hash-qb")
+    mp.plugin.init_plugin({"roots": mp.path})
+    mp.run(10000)
+    uid = mp.files(category="missing")[0]["refs"][0]["uid"]
+
+    # 越界任务（不在受管快照内）直接拒绝，不触碰客户端。
+    out = mp.plugin.recheck({"targets": [{"uid": uid, "hash": "outside-hash"}]})
+    assert out["succeeded"] == 0 and out["failed"] == 1
+    assert "受管巡检范围" in out["results"][0]["message"]
+    assert qb.rechecked == []
+
+    # 下载器内任务已消失时，实时复核拦截并记录失败审计。
+    qb.empty = True
+    gone = mp.plugin.recheck({"targets": [{"uid": uid, "hash": "hash-qb"}]})
+    assert gone["succeeded"] == 0 and gone["failed"] == 1
+    assert "不在下载器" in gone["results"][0]["message"]
+    assert qb.rechecked == []
+    qb.empty = False
+
+    # 客户端下发校验异常时只暴露脱敏原因，不泄露异常文本。
+    def fail_recheck(torrent_hashes):
+        raise TimeoutError("https://secret.example/passkey=secret")
+
+    qb.torrents_recheck = fail_recheck
+    failed = mp.plugin.recheck({"targets": [{"uid": uid, "hash": "hash-qb"}]})
+    assert failed["succeeded"] == 0 and failed["failed"] == 1
+    assert "超时" in failed["results"][0]["message"]
+    assert "secret" not in json.dumps([failed, mp.plugin.logs()])
+
+    # 锁占用时（扫描进行中）拒绝写操作。
+    assert mp.plugin._lock.acquire(blocking=False)
+    try:
+        with pytest.raises(HTTPException) as exc:
+            mp.plugin.recheck({"category": "missing"})
+        assert exc.value.status_code == 409
+    finally:
+        mp.plugin._lock.release()
+
+    # 配置变更导致快照过期时拒绝校验。
+    mp.plugin._config["hours"] = 48
+    with pytest.raises(HTTPException) as exc:
+        mp.plugin.recheck({"category": "missing"})
+    assert exc.value.status_code == 409 and "过期" in exc.value.detail
+
+    # MP 重置插件后同步清空审计日志。
+    assert mp.plugin.status()["audit_count"] == 3
+    kv.clear()
+    mp.plugin.init_plugin(None)
+    assert mp.plugin.status()["audit_count"] == 0
+    assert mp.plugin.logs()["total"] == 0
+
+
+def test_group_completeness_and_remove_tasks_preserves_local_files(mp):
+    (mp.folder / "high").mkdir()
+    (mp.folder / "high" / "movie.mkv").write_bytes(b"a" * 10000)
+    (mp.folder / "low").mkdir()
+    (mp.folder / "low" / "note.nfo").write_bytes(b"x")
+    (mp.folder / "part").mkdir()
+    (mp.folder / "part" / "cut.mkv").write_bytes(b"b" * 20)
+
+    qb_high = mp.add("qb-high", [("high/movie.mkv", 10000, True), ("high/poster.jpg", 5, True)], key="h-high")
+    tr_low = mp.add("tr-low", [("low/note.nfo", 1, True), ("low/big.mkv", 10000, True)], tr=True, key="h-low")
+    qb_part = mp.add("qb-part", [("part/cut.mkv", 100, True)], key="h-part")
+    mp.run(10000)
+
+    # 模拟旧版 v2 签名自动升级惰性补建 v3 完整度字段。
+    with mp.mod.database(mp.plugin._path()) as db:
+        db.execute("UPDATE meta SET v='\"v2:old\"' WHERE k='groups_signature'")
+
+    missing_groups = {g["clients"][0]: g for g in mp.files(category="missing", view="torrents")}
+    assert missing_groups["qb-high"]["completeness"] == 99.9
+    assert missing_groups["qb-high"]["missing_size"] == 5
+    assert missing_groups["tr-low"]["completeness"] == 0.0
+    assert missing_groups["tr-low"]["missing_size"] == 10000
+
+    mismatch_groups = mp.files(category="mismatch", view="torrents")
+    assert len(mismatch_groups) == 1
+    assert mismatch_groups[0]["completeness"] == 20.0
+    assert mismatch_groups[0]["missing_size"] == 80
+    assert mismatch_groups[0]["total_size"] == 100
+
+    # 移除任务仅从下载器移除，强制不删除本地保留文件，并记录 remove_task 审计日志。
+    uid_low = missing_groups["tr-low"]["tasks"][0]["uid"]
+    uid_part = mismatch_groups[0]["tasks"][0]["uid"]
+    res = mp.plugin.remove_tasks({
+        "targets": [
+            {"uid": uid_low, "hash": "h-low"},
+            {"uid": uid_part, "hash": "h-part"},
+        ],
+    })
+    assert res["requested"] == 2 and res["succeeded"] == 2 and res["failed"] == 0
+    assert tr_low.removed == [["h-low"]]
+    assert qb_part.removed == [["h-part"]]
+    assert qb_high.removed == []
+    assert (mp.folder / "low" / "note.nfo").is_file()
+    assert (mp.folder / "part" / "cut.mkv").is_file()
+
+    # 移除种子后快照立即同步：被删任务从残缺种子消失、缺失路径清除、保留的独占磁盘文件即时转为无主文件(watch)。
+    after_groups = mp.files(category="broken", view="torrents")
+    assert len(after_groups) == 1 and after_groups[0]["clients"] == ["qb-high"]
+    after_st = mp.plugin.status()
+    assert after_st["report"]["roots"][mp.path]["groups"]["broken"] == 1
+    assert after_st["report"]["roots"][mp.path]["groups"]["orphan"] == 2
+    assert {r["path"] for r in mp.files(category="watch")} == {mp.path + "/video.mkv", mp.path + "/part/cut.mkv"}
+    assert mp.files(category="mismatch") == []
+    assert {i["name"]: i["count"] for i in after_st["instances"]} == {"qb-high": 1, "tr-low": 0, "qb-part": 0}
+
+    logs = mp.plugin.logs(action="remove_task")
+    assert logs["total"] == 2
+    assert all(row["ok"] and row["detail"]["delete_files"] is False for row in logs["rows"])
+
+    # 空目标、越界目标与过期快照均拦截。
+    with pytest.raises(HTTPException) as exc:
+        mp.plugin.remove_tasks({"targets": []})
+    assert exc.value.status_code == 409
+
+    out = mp.plugin.remove_tasks({"targets": [{"uid": uid_low, "hash": "unknown-hash"}]})
+    assert out["succeeded"] == 0 and out["failed"] == 1 and "受管巡检范围" in out["results"][0]["message"]
+
+    mp.plugin._config["hours"] = 72
+    with pytest.raises(HTTPException) as exc:
+        mp.plugin.remove_tasks({"targets": [{"uid": uid_low, "hash": "h-low"}]})
+    assert exc.value.status_code == 409 and "过期" in exc.value.detail
+
+
+def test_orphan_directory_grouping_distinguishes_whole_and_mixed_dirs(mp):
+    # 根目录独立无引用文件 + 整目录无引用（含受保护 .nfo）+ 分类目录下整目录 BDMV + 混在保种目录中的孤儿文件。
+    (mp.folder / "solo.mkv").write_bytes(b"solo")
+    (mp.folder / "album").mkdir()
+    (mp.folder / "album" / "01.flac").write_bytes(b"11111")
+    (mp.folder / "album" / "02.flac").write_bytes(b"22222")
+    (mp.folder / "album" / "info.nfo").write_bytes(b"nfo")
+    (mp.folder / "Movies" / "DeletedBDMV" / "BDMV" / "STREAM").mkdir(parents=True)
+    (mp.folder / "Movies" / "DeletedBDMV" / "BDMV" / "STREAM" / "00001.m2ts").write_bytes(b"bdmv-data")
+    (mp.folder / "Movies" / "ActiveMovie").mkdir(parents=True)
+    (mp.folder / "Movies" / "ActiveMovie" / "main.mkv").write_bytes(b"active")
+    (mp.folder / "Movies" / "ActiveMovie" / "extra.mkv").write_bytes(b"orphan")
+
+    mp.add("qb", [("video.mkv", 3, True), ("Movies/ActiveMovie/main.mkv", 6, True)], key="h1")
+    assert mp.run(10000)[mp.path]["counts"]["watch"] == 5
+    assert mp.run(100000)[mp.path]["counts"]["review"] == 5
+
+    gcounts = mp.plugin.status()["report"]["roots"][mp.path]["groups"]
+    assert gcounts["orphan"] == 4 and gcounts["review"] == 4 and gcounts["watch"] == 0
+
+    rows = {r["title"]: r for r in mp.files(category="orphan", view="torrents")}
+    assert set(rows) == {"solo.mkv", "album", "Movies/DeletedBDMV", "Movies/ActiveMovie"}
+    assert rows["solo.mkv"]["kind"] == "file" and not rows["solo.mkv"]["whole_dir"]
+    assert rows["album"]["kind"] == "dir" and rows["album"]["whole_dir"]
+    assert rows["album"]["file_count"] == 2 and rows["album"]["companion_count"] == 1
+    assert rows["Movies/DeletedBDMV"]["kind"] == "dir" and rows["Movies/DeletedBDMV"]["whole_dir"]
+    assert rows["Movies/ActiveMovie"]["kind"] == "dir" and not rows["Movies/ActiveMovie"]["whole_dir"]
+    assert rows["Movies/ActiveMovie"]["active_in_dir"] == 1
+
+
+def test_quarantine_move_prune_restore_and_purge_guardrails(mp):
+    (mp.folder / "pack" / "sub").mkdir(parents=True)
+    f1 = mp.folder / "pack" / "sub" / "a.mkv"
+    f2 = mp.folder / "pack" / "b.mkv"
+    comp = mp.folder / "pack" / "movie.nfo"
+    f1.write_bytes(b"aaaa")
+    f2.write_bytes(b"bbbbbb")
+    comp.write_bytes(b"nfo")
+    mp.add("qb")
+    # 即使仅刚发现（watch / 新发现），用户手动清理也可直接安全移入同卷回收站，不再锁死 24 小时。
+    mp.run(10000)
+
+    # 禁止绕过回收站直接永久删除。
+    with pytest.raises(HTTPException) as exc:
+        mp.plugin.clean({"mode": "purge", "paths": [f1.as_posix()]})
+    assert exc.value.status_code == 409 and "回收站" in exc.value.detail
+
+    orphan = mp.files(category="orphan", view="torrents")[0]
+    assert orphan["companion_count"] == 1
+    res = mp.plugin.clean({"mode": "quarantine", "orphan_ids": [{"root": mp.path, "oid": orphan["oid"]}]})
+    # 整目录无种时连带同目录伴生 .nfo 一起移入回收站，并彻底清理空目录 pack。
+    assert res["succeeded"] == 3 and res["failed"] == 0 and res["freed_bytes"] == 13
+    assert not f1.exists() and not f2.exists() and not comp.exists()
+    assert not (mp.folder / "pack").exists() and mp.folder.is_dir()
+
+    # 快照与回收站统计立即更新，且再次巡检自动忽略 .seedaudit_trash。
+    st = mp.plugin.status()
+    assert st["quarantine_count"] == 3 and st["quarantine_size"] == 13
+    assert st["report"]["roots"][mp.path]["groups"]["orphan"] == 0
+    assert mp.run(100100)[mp.path]["counts"].get("watch", 0) == 0
+
+    q_page = mp.plugin.quarantine()
+    assert q_page["total"] == 3 and q_page["active_count"] == 3
+    by_name = {Path(r["original_path"]).name: r for r in q_page["rows"]}
+
+    # 还原第一个文件并拒绝覆盖原路径已存在的同名文件。
+    r1 = mp.plugin.restore({"ids": [by_name["a.mkv"]["id"]]})
+    assert r1["succeeded"] == 1 and f1.read_bytes() == b"aaaa"
+
+    f2.parent.mkdir(parents=True, exist_ok=True)
+    f2.write_bytes(b"new-content")
+    r2 = mp.plugin.restore({"ids": [by_name["b.mkv"]["id"]]})
+    assert r2["succeeded"] == 0 and "拒绝覆盖" in r2["results"][0]["message"]
+    assert f2.read_bytes() == b"new-content"
+
+    # 在回收站内直接支持彻底清空，无需隐藏开关。
+    purged = mp.plugin.purge({"all": True})
+    assert purged["succeeded"] == 2 and purged["freed_bytes"] == 9
+    assert mp.plugin.status()["quarantine_count"] == 0
+    assert not Path(by_name["b.mkv"]["quarantine_path"]).exists()
+
+    # 审计日志完整记录 quarantine / restore / purge。
+    assert mp.plugin.logs(action="quarantine")["total"] == 3
+    assert mp.plugin.logs(action="restore")["total"] == 2
+    assert mp.plugin.logs(action="purge")["total"] == 2
+
+
+def test_clean_live_recheck_blocks_seeded_modified_hardlinked_and_newly_seeded(mp, tmp_path):
+    watch_file = mp.folder / "new-watch.mkv"
+    mod_file = mp.folder / "modified.mkv"
+    link_file = mp.folder / "linked.mkv"
+    reseed_file = mp.folder / "reseeded.mkv"
+    safe_file = mp.folder / "safe.mkv"
+    for f in (mod_file, link_file, reseed_file, safe_file):
+        f.write_bytes(b"12345")
+
+    qb = mp.add("qb", [("video.mkv", 3, True)], key="h1")
+    mp.run(10000)
+    watch_file.write_bytes(b"fresh")
+    mp.run(100000)
+
+    # 巡检后发生：1) 文件被修改；2) 新增硬链接到媒体库；3) 下载器新增辅种任务引用 reseed_file。
+    mod_file.write_bytes(b"999999")
+    lib = tmp_path / "media"
+    lib.mkdir()
+    os.link(link_file, lib / "linked.mkv")
+
+    orig_info = qb.torrents_info
+    orig_files = qb.torrents_files
+    qb.torrents_info = lambda: orig_info() + [
+        dict(hash="h-new", name="reseeded", save_path="/download", state="stalledUP", progress=1,
+             tracker="https://pt.example/announce")
+    ]
+    qb.torrents_files = lambda torrent_hash: (
+        [dict(name="reseeded.mkv", size=5, priority=1)] if torrent_hash == "h-new" else orig_files(torrent_hash)
+    )
+
+    res = mp.plugin.clean({
+        "mode": "quarantine",
+        "paths": [
+            (mp.folder / "video.mkv").as_posix(),
+            watch_file.as_posix(),
+            mod_file.as_posix(),
+            link_file.as_posix(),
+            reseed_file.as_posix(),
+            safe_file.as_posix(),
+            (lib / "linked.mkv").as_posix(),
+        ],
+    })
+    by_path = {r["path"]: r for r in res["results"]}
+    assert not by_path[(mp.folder / "video.mkv").as_posix()]["ok"] and "引用" in by_path[(mp.folder / "video.mkv").as_posix()]["message"]
+    assert by_path[watch_file.as_posix()]["ok"]
+    assert not by_path[mod_file.as_posix()]["ok"] and "修改" in by_path[mod_file.as_posix()]["message"]
+    assert not by_path[link_file.as_posix()]["ok"] and "硬链接" in by_path[link_file.as_posix()]["message"]
+    assert not by_path[reseed_file.as_posix()]["ok"] and "新增" in by_path[reseed_file.as_posix()]["message"]
+    assert not by_path[(lib / "linked.mkv").as_posix()]["ok"] and "受管目录" in by_path[(lib / "linked.mkv").as_posix()]["message"]
+    assert by_path[safe_file.as_posix()]["ok"]
+    assert not safe_file.exists() and not watch_file.exists()
+    assert (mp.folder / "video.mkv").is_file() and mod_file.is_file() and link_file.is_file() and reseed_file.is_file()
+    assert (lib / "linked.mkv").is_file()
+
+
+def test_remove_tasks_quarantine_exclusive_protects_shared_and_hardlinks(mp, tmp_path):
+    lib = tmp_path / "media"
+    lib.mkdir()
+    mp.plugin._config["libraries"] = lib.as_posix()
+
+    (mp.folder / "broken").mkdir()
+    keep_link = mp.folder / "broken" / "hardlinked.mkv"
+    only_file = mp.folder / "broken" / "exclusive.mkv"
+    keep_link.write_bytes(b"11111")
+    only_file.write_bytes(b"222222")
+    os.link(keep_link, lib / "hardlinked.mkv")
+
+    (mp.folder / "shared.mkv").write_bytes(b"shared")
+    qb_solo = mp.add("qb-solo", [
+        ("broken/hardlinked.mkv", 5, True),
+        ("broken/exclusive.mkv", 6, True),
+        ("broken/missing.mkv", 99, True),
+    ], key="h-solo")
+    tr_a = mp.add("tr-a", [("shared.mkv", 6, True)], tr=True, key="h-sa")
+    mp.add("tr-b", [("shared.mkv", 6, True)], tr=True, key="h-sb")
+    mp.run(10000)
+
+    broken = mp.files(category="broken", view="torrents")[0]
+    assert broken["exclusive_present_count"] == 1 and broken["hardlinked_count"] == 1
+    uid_solo = broken["tasks"][0]["uid"]
+    qb_solo.empty = False
+
+    # 移除独占残缺种子并顺带移入回收站：仅移动 nlink==1 的 exclusive.mkv，硬链接文件与媒体库原封不动！
+    orig_solo_info = qb_solo.torrents_info
+    def delete_solo(delete_files=False, torrent_hashes=None):
+        assert delete_files is False
+        qb_solo.removed.append(list(torrent_hashes or []))
+        qb_solo.empty = True
+    qb_solo.torrents_delete = delete_solo
+
+    res = mp.plugin.remove_tasks({
+        "targets": [{"uid": uid_solo, "hash": "h-solo"}],
+        "quarantine_exclusive": True,
+    })
+    assert res["succeeded"] == 1 and res["quarantined_count"] == 1 and res["quarantined_bytes"] == 6
+    assert not only_file.exists()
+    assert keep_link.is_file() and (lib / "hardlinked.mkv").is_file()
+    # 移除独占残缺种子后该种子立即从残缺种子消失，硬链接文件保留为受保护文件而非无主文件。
+    assert mp.files(category="broken", view="torrents") == []
+    assert mp.plugin.status()["report"]["roots"][mp.path]["groups"]["broken"] == 0
+    assert {o["title"] for o in mp.files(category="orphan", view="torrents")} == {"video.mkv"}
+
+    # 多站共享文件仅移除其中一个任务时，即使开启 quarantine_exclusive 也绝对保护共享文件，并即时降级为单站保种。
+    shared_row = mp.files(category="shared", view="files")[0]
+    ref_a = next(r for r in shared_row["refs"] if r["hash"] == "h-sa")
+    res_shared = mp.plugin.remove_tasks({
+        "targets": [{"uid": ref_a["uid"], "hash": "h-sa"}],
+        "quarantine_exclusive": True,
+    })
+    assert res_shared["succeeded"] == 1 and res_shared["quarantined_count"] == 0
+    assert (mp.folder / "shared.mkv").is_file()
+    assert mp.files(category="shared", view="torrents") == []
+    normal_groups = mp.files(category="normal", view="torrents")
+    assert len(normal_groups) == 1 and [t["hash"] for t in normal_groups[0]["tasks"]] == ["h-sb"]
+
+
+def test_anomalies_duplicate_same_site_dead_and_transient_trackers(mp):
+    (mp.folder / "dup.mkv").write_bytes(b"dupdata")
+    (mp.folder / "dead-qb.mkv").write_bytes(b"deadqb")
+    (mp.folder / "dead-tr.mkv").write_bytes(b"deadtr")
+    (mp.folder / "warn-tr.mkv").write_bytes(b"warntr")
+
+    class CustomQB:
+        def __init__(self, rows, file_map, tracker_map=None):
+            self.rows = rows
+            self.file_map = file_map
+            self.tracker_map = tracker_map or {}
+            self.removed = []
+
+        def torrents_info(self):
+            return self.rows
+
+        def torrents_files(self, torrent_hash):
+            return self.file_map[torrent_hash]
+
+        def torrents_trackers(self, torrent_hash):
+            return self.tracker_map.get(torrent_hash, [])
+
+        def torrents_delete(self, delete_files=False, torrent_hashes=None):
+            assert delete_files is False
+            self.removed.append(list(torrent_hashes or []))
+
+    class CustomTR:
+        def __init__(self, items):
+            self.items = items
+            self.removed = []
+
+        def get_torrents(self, ids=None, arguments=None):
+            chosen = [it for it in self.items if not ids or it["hashString"] in ids]
+            return [NS(fields=it) for it in chosen]
+
+        def remove_torrent(self, ids, delete_data=False):
+            assert delete_data is False
+            self.removed.append(list(ids))
+
+    qb = CustomQB(
+        rows=[
+            # 与 tr 完全相同的 info_hash 跨端重复挂种 -> 应识别为重复挂种。
+            dict(hash="dup-same-hash", name="Dup Show", save_path="/download", state="stalledUP", progress=1,
+                 tracker="https://tracker.site.example/announce?passkey=secret",
+                 added_on=1000, seeding_time=86400 * 30, uploaded=500000, ratio=5.0),
+            # 同站不同 info_hash 共用同一批文件（例如不同块大小的站内多发）-> 绝不能误判为冗余！
+            dict(hash="same-site-diff-hash", name="Dup Show", save_path="/download", state="stalledUP", progress=1,
+                 tracker="https://tracker.site.example/announce?passkey=secret",
+                 added_on=1500, seeding_time=86400 * 10, uploaded=1000, ratio=1.0),
+            dict(hash="dead-qb-h", name="Dead QB", save_path="/download", state="stalledUP", progress=1,
+                 tracker="", trackers_count=1, added_on=2000, seeding_time=3600, uploaded=0, ratio=0.0),
+        ],
+        file_map={
+            "dup-same-hash": [dict(name="dup.mkv", size=7, priority=1)],
+            "same-site-diff-hash": [dict(name="dup.mkv", size=7, priority=1)],
+            "dead-qb-h": [dict(name="dead-qb.mkv", size=6, priority=1)],
+        },
+        tracker_map={
+            "dead-qb-h": [dict(url="https://tracker.deadqb.example/announce?passkey=secret", status=4, msg="Torrent not found")],
+        },
+    )
+    tr = CustomTR([
+        dict(hashString="dup-same-hash", name="Dup Show", downloadDir="/download", status=6, percentDone=1,
+             error=0, errorString="", trackers=[{"announce": "https://tracker.site.example/announce?k=secret"}],
+             trackerStats=[{"announce": "https://tracker.site.example/announce", "hasAnnounced": True,
+                            "lastAnnounceSucceeded": True, "lastAnnounceResult": "Success"}],
+             addedDate=5000, secondsSeeding=3600, uploadedEver=100, uploadRatio=0.1,
+             files=[dict(name="dup.mkv", length=7)], wanted=[1]),
+        dict(hashString="dead-tr-h", name="Dead TR", downloadDir="/download", status=6, percentDone=1,
+             error=2, errorString="Unregistered torrent https://secret.example",
+             trackers=[{"announce": "https://tracker.deadtr.example/announce"}],
+             trackerStats=[{"announce": "https://tracker.deadtr.example/announce", "hasAnnounced": True,
+                            "lastAnnounceSucceeded": False, "lastAnnounceResult": "Unregistered torrent"}],
+             addedDate=5000, secondsSeeding=7200, uploadedEver=0, uploadRatio=0.0,
+             files=[dict(name="dead-tr.mkv", length=6)], wanted=[1]),
+        dict(hashString="warn-tr-h", name="Warn TR", downloadDir="/download", status=6, percentDone=1,
+             error=2, errorString="Connection timed out",
+             trackers=[{"announce": "https://tracker.warntr.example/announce"}],
+             trackerStats=[{"announce": "https://tracker.warntr.example/announce", "hasAnnounced": True,
+                            "lastAnnounceSucceeded": False, "lastAnnounceResult": "Connection timed out"}],
+             addedDate=5000, secondsSeeding=7200, uploadedEver=0, uploadRatio=0.0,
+             files=[dict(name="warn-tr.mkv", length=6)], wanted=[1]),
+    ])
+    mp.configs["qb"] = NS(type="qbittorrent", enabled=True, config=dict(host="qb", password="secret"),
+                          path_mapping=[(mp.path, "/download")])
+    mp.services["qb"] = NS(type="qbittorrent", instance=NS(qbc=qb, trc=qb))
+    mp.configs["tr"] = NS(type="transmission", enabled=True, config=dict(host="tr", password="secret"),
+                          path_mapping=[(mp.path, "/download")])
+    mp.services["tr"] = NS(type="transmission", instance=NS(qbc=tr, trc=tr))
+
+    mp.run(10000)
+    gcounts = mp.plugin.status()["report"]["roots"][mp.path]["groups"]
+    # 临时连接超时（warn-tr-h）不进入异常种子与体检待处理计数，只保留确定可处理的重复挂种 + 失效死种。
+    assert gcounts["abnormal"] == 3
+    assert gcounts["duplicate"] == 1
+    assert gcounts["dead"] == 2
+    assert "tracker_warn" not in gcounts
+
+    # 同哈希跨端重复推荐保留做种更久的 qb，移除冗余 tr；同站不同哈希 same-site-diff-hash 不误入重复！
+    dup_rows = mp.files(category="duplicate", view="torrents")
+    assert len(dup_rows) == 1
+    assert dup_rows[0]["hash"] == "dup-same-hash"
+    assert dup_rows[0]["tasks"][0]["client"] == "qb" and dup_rows[0]["tasks"][0]["recommended_keep"]
+    assert [t["client"] for t in dup_rows[0]["remove_targets"]] == ["tr"]
+
+    dead_rows = {r["task"]["hash"]: r for r in mp.files(category="dead", view="torrents")}
+    assert set(dead_rows) == {"dead-qb-h", "dead-tr-h"}
+    assert dead_rows["dead-qb-h"]["site"] == "tracker.deadqb.example"
+    assert "不存在" in dead_rows["dead-qb-h"]["message"]
+    assert "未注册" in dead_rows["dead-tr-h"]["message"]
+    assert dead_rows["dead-tr-h"]["is_sole_seed"] and dead_rows["dead-tr-h"]["exclusive_present_count"] == 1
+
+    # 临时异常不再列入异常列表，且扩展中文死种关键词能正确识别。
+    assert mp.files(category="tracker_warn", view="torrents") == []
+    assert mp.mod.adapters.classify_tracker(["该种子已撤种或未找到"])[0] == "dead"
+    assert mp.mod.adapters.classify_tracker(["种子无效"])[0] == "dead"
+    assert mp.mod.adapters.classify_tracker(["Connection timed out"])[0] == "warn"
+    assert "secret" not in json.dumps([dup_rows, list(dead_rows.values())])
+
+    # 一键去重仅移除冗余 tr 上的 dup-same-hash，保留共享文件 dup.mkv，且重复异常立即消失。
+    dedup = mp.plugin.remove_tasks({"targets": dup_rows[0]["remove_targets"]})
+    assert dedup["succeeded"] == 1 and tr.removed == [["dup-same-hash"]]
+    assert (mp.folder / "dup.mkv").is_file()
+    assert mp.files(category="duplicate", view="torrents") == []
+    after_dedup = mp.plugin.status()["report"]["roots"][mp.path]["groups"]
+    assert after_dedup["duplicate"] == 0 and after_dedup["abnormal"] == 2
+
+    # 模拟旧库 report 缺失 groups_token（如 files() 先升级了 groups_signature 但 report 未同步）时，
+    # status() 自动按新表重算并回写 groups_token 与最新计数，二次调用不再重算。
+    with mp.mod.database(mp.plugin._path()) as db:
+        rep = mp.mod.read(db, "report")
+        rep.pop("groups_token", None)
+        rep["roots"][mp.path]["groups"]["abnormal"] = 99
+        mp.mod.write(db, "report", rep)
+    assert mp.plugin.status()["report"]["roots"][mp.path]["groups"]["abnormal"] == 2
+    with mp.mod.database(mp.plugin._path()) as db:
+        persisted_rep = mp.mod.read(db, "report")
+        persisted = persisted_rep["roots"][mp.path]["groups"]
+        assert persisted["broken"] == 0 and persisted["abnormal"] == 2
+        assert persisted_rep["groups_token"].startswith(mp.mod.storage.GROUPS_SCHEMA_VERSION + ":") if hasattr(mp.mod, "storage") else persisted_rep["groups_token"].startswith("v7:")

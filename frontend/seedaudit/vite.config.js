@@ -20,7 +20,7 @@ export default defineConfig({
   ],
   build: {
     outDir: fileURLToPath(new URL('../../plugins.v3/seedaudit/dist', import.meta.url)),
-    assetsDir: 'assets/v1',
+    assetsDir: 'assets/v2',
     emptyOutDir: true,
     target: 'esnext',
   },
