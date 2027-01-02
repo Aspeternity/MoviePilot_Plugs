@@ -7,6 +7,7 @@ MoviePilot V3 插件仓库，由 [Aspeternity](https://github.com/Aspeternity) �
 | 插件 | 插件 ID | 当前版本 | 最低 MoviePilot 版本 |
 | --- | --- | --- | --- |
 | NodeSeek 论坛签到 | `NodeSeekV3` | `1.7.0` | `3.2.8` |
+| [PT 保种巡检](SeedAudit.md) | `SeedAudit` | `1.0.0` | `3.2.8` |
 
 ## 安装
 
@@ -16,8 +17,8 @@ MoviePilot V3 插件仓库，由 [Aspeternity](https://github.com/Aspeternity) �
    https://github.com/Aspeternity/MoviePilot_Plugs
    ```
 
-2. 刷新插件市场，搜索「NodeSeek 论坛签到」，确认来源为本仓库后安装。
-3. 打开插件配置，选择 Cookie 来源、设置签到计划，勾选定时签到并保存。保存时会自动验证登录。
+2. 刷新插件市场，搜索「NodeSeek 论坛签到」或「PT 保种巡检」，确认来源为本仓库后安装。
+3. 签到插件需要选择 Cookie 来源并设置签到计划，保存时会自动验证登录。巡检插件请先按[配置说明](SeedAudit.md)核对路径并手动扫描。
 
 仓库代码通过 `main` 分支和 `package.v3.json` 提供，无需下载 ZIP 后手动安装，
 也不要求先创建 GitHub Release。MoviePilot 需要能够访问 GitHub。
@@ -25,6 +26,10 @@ MoviePilot V3 插件仓库，由 [Aspeternity](https://github.com/Aspeternity) �
 已有本地安装迁移时，先备份原始源码和插件配置，使用插件的来源选择或切换入口，
 按界面提示选择本仓库。保留插件 ID，不要通过卸载插件来进行首次迁移。
 不同版本的来源管理界面可能不同，以实际界面和日志为准。
+
+## PT 保种巡检
+
+动态发现 MoviePilot 管理的 qBittorrent 和 Transmission 实例，逐文件检查缺失、大小异常、共享任务、硬链接和无引用候选。只读下载器与媒体目录，不移除任务，也不修改文件。详见[首次配置与巡检说明](SeedAudit.md)。
 
 ## NodeSeek 论坛签到
 
@@ -69,6 +74,8 @@ MoviePilot V3 插件仓库，由 [Aspeternity](https://github.com/Aspeternity) �
 
 ```text
 plugins.v3/nodeseekv3/   插件源码
+plugins.v3/seedaudit/    PT 保种巡检源码
+frontend/                各插件 Vue 源码
 tests/                  离线行为测试
 package.v3.json         插件市场索引
 requirements-dev.txt    本地测试依赖
